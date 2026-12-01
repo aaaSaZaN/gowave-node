@@ -20,6 +20,7 @@ type Config struct {
 	SniVerification            bool
 	DisableHashedSetCheck      bool
 	XrayS6ServiceDir           string
+	XrayConfigPath             string
 
 	Payload *NodePayload
 }
@@ -120,6 +121,11 @@ func LoadConfig() (*Config, error) {
 		internalSocket = "rw-node-" + internalToken[:min(16, len(internalToken))]
 	}
 
+	xrayConfigPath, err := resolveXrayConfigPath(os.Getenv("GOWAVE_NODE_XRAY_CONFIG_PATH"))
+	if err != nil {
+		return nil, err
+	}
+
 	xtlsSocket := os.Getenv("XTLS_API_SOCKET_PATH")
 	if xtlsSocket == "" {
 		xtlsSocket = filepath.Join(RuntimeDir(), "xray.sock")
@@ -148,6 +154,26 @@ func LoadConfig() (*Config, error) {
 		SniVerification:            parseBool(os.Getenv("SNI_VERIFICATION"), false),
 		DisableHashedSetCheck:      parseBool(os.Getenv("DISABLE_HASHED_SET_CHECK"), false),
 		XrayS6ServiceDir:           s6ServiceDir,
+		XrayConfigPath:             xrayConfigPath,
 		Payload:                    payload,
 	}, nil
+}
+
+func resolveXrayConfigPath(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) {
+		return "", errors.New("GOWAVE_NODE_XRAY_CONFIG_PATH must be an absolute path")
+	}
+	info, err := os.Stat(path)
+	if strings.HasSuffix(path, string(filepath.Separator)) || (err == nil && info.IsDir()) {
+		return filepath.Join(path, "xray.json"), nil
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".json", ".jsonc":
+		return filepath.Clean(path), nil
+	default:
+		return "", errors.New("GOWAVE_NODE_XRAY_CONFIG_PATH must name a JSON file or a directory (add a trailing slash for a new directory)")
+	}
 }

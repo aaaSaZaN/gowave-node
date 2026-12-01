@@ -45,6 +45,7 @@ type ProcessManager struct {
 	assetDir      string
 	pendingCore   string
 	configPath    string
+	configSocket  *configSocket
 	execPath      string
 	ringBuffer    *logger.RingBuffer
 }
@@ -102,13 +103,20 @@ func FindCorePath(s6Available bool) string {
 	return ""
 }
 
-func NewProcessManager(serviceDir string, ringBuffer *logger.RingBuffer) *ProcessManager {
+func NewProcessManager(serviceDir, configPath string, ringBuffer *logger.RingBuffer) *ProcessManager {
 	if serviceDir == "" {
 		serviceDir = "/run/service/xray"
 	}
 	controlFifo := filepath.Join(serviceDir, "supervise", "control")
 	_, err := os.Stat(controlFifo)
 	s6Available := err == nil
+	if configPath == "" && s6Available {
+		if run, err := os.ReadFile(filepath.Join(serviceDir, "run")); err == nil && !managedS6Run(run) {
+			// A custom run script may still point at the original runtime file.
+			configPath = filepath.Join(config.RuntimeDir(), "xray.json")
+			log.Printf("[XRAY] Using file configuration for custom s6 run script")
+		}
+	}
 
 	execPath := FindCorePath(s6Available)
 	localCoreURL := os.Getenv("CUSTOM_CORE_URL")
@@ -150,12 +158,35 @@ func NewProcessManager(serviceDir string, ringBuffer *logger.RingBuffer) *Proces
 		serviceDir:   serviceDir,
 		controlFifo:  controlFifo,
 		s6Available:  s6Available,
-		configPath:   filepath.Join(config.RuntimeDir(), "xray.json"),
+		configPath:   configPath,
 		assetDir:     assetDir,
 		custom:       localCoreURL != "" || updater.IsCustomCore(execPath),
 		execPath:     execPath,
 		ringBuffer:   ringBuffer,
 	}
+}
+
+// configSource is called with p.mu held.
+func (p *ProcessManager) configSource() (*configSocket, error) {
+	if p.configSocket == nil {
+		source, err := newConfigSocket()
+		if err != nil {
+			return nil, err
+		}
+		p.configSocket = source
+	}
+	return p.configSocket, nil
+}
+
+func (p *ProcessManager) CloseConfigSocket() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.configSocket == nil {
+		return nil
+	}
+	err := p.configSocket.close()
+	p.configSocket = nil
+	return err
 }
 
 func (p *ProcessManager) HasLocalCoreOverride() bool { return p.localCoreURL != "" }
@@ -262,26 +293,50 @@ func (p *ProcessManager) ensureLocalCore(ctx context.Context, path string) error
 
 // ValidateConfig is called with the controller's state.Operation gate held.
 func (p *ProcessManager) ValidateConfig(ctx context.Context, cfg map[string]interface{}) error {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
 	p.mu.Lock()
 	path, assetDir, configPath := p.execPath, p.assetDir, p.configPath
 	if p.pendingCore != "" {
 		path = p.pendingCore
 	}
+	var source *configSocket
+	if configPath == "" {
+		source, err = p.configSource()
+	}
 	p.mu.Unlock()
-	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	// Xray v26.10+ picks the loader from the extension and rejects unknown ones.
-	stage := strings.TrimSuffix(configPath, filepath.Ext(configPath)) + ".validate.json"
-	if err = config.WritePrivate(stage, data); err != nil {
-		return err
+
+	var configArg string
+	if source != nil {
+		source.setCandidate(data)
+		defer source.setCandidate(nil)
+		configArg = source.address + ":" + candidateCoreConfig
+	} else {
+		dir := filepath.Dir(configPath)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		// Xray checks the extension of regular configuration files.
+		stage, err := os.CreateTemp(dir, ".xray-validate-*.json")
+		if err != nil {
+			return err
+		}
+		configArg = stage.Name()
+		defer os.Remove(configArg)
+		_, err = stage.Write(data)
+		if err = errors.Join(err, stage.Close()); err != nil {
+			return err
+		}
 	}
-	defer os.Remove(stage)
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	log.Printf("[XRAY] Validating configuration with core %s...", path)
-	cmd := exec.CommandContext(ctx, path, "run", "-test", "-format", "json", "-config", stage)
+	cmd := exec.CommandContext(ctx, path, "run", "-test", "-format", "json", "-config", configArg)
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+assetDir, "xray.location.asset="+assetDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -293,11 +348,22 @@ func (p *ProcessManager) ValidateConfig(ctx context.Context, cfg map[string]inte
 func (p *ProcessManager) Start(cfg map[string]interface{}) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.s6Available && p.directCmd != nil {
+		return errors.New("core is already running")
+	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	if err = config.WritePrivate(p.configPath, data); err != nil {
+	configArg := p.configPath
+	var source *configSocket
+	if configArg == "" {
+		source, err = p.configSource()
+		if err != nil {
+			return err
+		}
+		configArg = source.address + ":" + activeCoreConfig
+	} else if err := config.WritePrivateFile(configArg, data); err != nil {
 		return err
 	}
 	if p.pendingCore != "" && p.pendingCore != p.execPath {
@@ -312,8 +378,11 @@ func (p *ProcessManager) Start(cfg map[string]interface{}) error {
 		p.pendingCore = ""
 	}
 	p.custom = p.pendingCustom
+	if source != nil {
+		source.setActive(data)
+	}
 	if p.s6Available {
-		if err := p.prepareS6Run(); err != nil {
+		if err := p.prepareS6Run(configArg); err != nil {
 			return err
 		}
 		log.Printf("[XRAY] Starting core via s6 supervisor: %s", p.serviceDir)
@@ -325,11 +394,8 @@ func (p *ProcessManager) Start(cfg map[string]interface{}) error {
 		}
 		return nil
 	}
-	if p.directCmd != nil {
-		return errors.New("core is already running")
-	}
-	log.Printf("[XRAY] Starting core: %s run -config %s", p.execPath, p.configPath)
-	cmd := exec.Command(p.execPath, "run", "-config", p.configPath)
+	log.Printf("[XRAY] Starting core: %s run -config %s", p.execPath, configArg)
+	cmd := exec.Command(p.execPath, "run", "-format", "json", "-config", configArg)
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+p.assetDir, "xray.location.asset="+p.assetDir)
 	if p.ringBuffer != nil {
 		// Xray writes its access and error logs to stdout; forwarding them
@@ -369,9 +435,14 @@ func (p *ProcessManager) Start(cfg map[string]interface{}) error {
 	}()
 	return nil
 }
-func (p *ProcessManager) Stop() error {
+func (p *ProcessManager) Stop() (err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer func() {
+		if err == nil && p.configSocket != nil {
+			p.configSocket.setActive(nil)
+		}
+	}()
 	if p.s6Available {
 		log.Printf("[XRAY] Stopping core via s6 supervisor: %s", p.serviceDir)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

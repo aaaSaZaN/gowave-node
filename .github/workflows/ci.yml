@@ -42,3 +42,5 @@ jobs:
       - run: docker build -f tests/smoke/Dockerfile -t gowave-node-smoke .
       - run: docker run --rm --cap-drop=ALL gowave-node-smoke native
       - run: docker run --rm --cap-drop=ALL gowave-node-smoke s6
+      - run: docker run --rm --cap-drop=ALL gowave-node-smoke native file
+      - run: docker run --rm --cap-drop=ALL gowave-node-smoke s6 file

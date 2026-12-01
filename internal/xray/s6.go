@@ -18,6 +18,10 @@ func recognizedStockRun(data []byte) bool {
 	line, body, ok := strings.Cut(text, "\n")
 	return ok && (line == "#!/command/with-contenv sh" || line == "#!/bin/sh") && strings.TrimSpace(body) == stockS6Body
 }
+
+func managedS6Run(data []byte) bool {
+	return recognizedStockRun(data) || strings.Contains(string(data), managedS6Marker)
+}
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 func writeRun(path string, data []byte, mode os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".run-*")
@@ -39,10 +43,9 @@ func writeRun(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(f.Name(), path)
 }
 
-// The stock script's Unix-HTTP loader is absent from some stable Xray releases.
-// Only the exact reference script (or our own managed version) is adapted. The
-// original is restored when the supervised process stops, including on shutdown.
-func (p *ProcessManager) prepareS6Run() error {
+// Only the reference script or a managed version is adapted. The original is
+// restored when the supervised process stops.
+func (p *ProcessManager) prepareS6Run(configArg string) error {
 	path := filepath.Join(p.serviceDir, "run")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -51,6 +54,9 @@ func (p *ProcessManager) prepareS6Run() error {
 	backup := path + ".gowave-node-original"
 	managed := strings.Contains(string(data), managedS6Marker)
 	if !recognizedStockRun(data) && !managed {
+		if p.configPath == "" {
+			return errors.New("s6 run script changed since node startup; restart the node to use file configuration")
+		}
 		return nil
 	}
 	if !managed {
@@ -76,7 +82,7 @@ func (p *ProcessManager) prepareS6Run() error {
 		return errors.New("unrecognized s6 backup; refusing to replace run script")
 	}
 	header, _, _ := strings.Cut(string(original), "\n")
-	script := header + "\n" + managedS6Marker + "exec 2>&1\nexport XRAY_LOCATION_ASSET=" + shellQuote(p.assetDir) + "\nexec " + shellQuote(p.execPath) + " run -format json -config " + shellQuote(p.configPath) + "\n"
+	script := header + "\n" + managedS6Marker + "exec 2>&1\nexport XRAY_LOCATION_ASSET=" + shellQuote(p.assetDir) + "\nexec " + shellQuote(p.execPath) + " run -format json -config " + shellQuote(configArg) + "\n"
 	return writeRun(path, []byte(script), 0755)
 }
 func (p *ProcessManager) restoreS6Run() error {

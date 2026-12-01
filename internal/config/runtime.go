@@ -44,6 +44,14 @@ func WritePrivate(path string, data []byte) error {
 	if err := PrivateDir(filepath.Dir(path)); err != nil {
 		return err
 	}
+	return WritePrivateFile(path, data)
+}
+
+// WritePrivateFile replaces a file atomically without changing its parent directory's permissions.
+func WritePrivateFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".stage-*")
 	if err != nil {
 		return err

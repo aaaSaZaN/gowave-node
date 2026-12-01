@@ -129,7 +129,8 @@ func main() {
 	}
 	defer lock.ReleaseInstanceLock()
 
-	processMgr := xray.NewProcessManager(cfg.XrayS6ServiceDir, xrayRingBuffer)
+	processMgr := xray.NewProcessManager(cfg.XrayS6ServiceDir, cfg.XrayConfigPath, xrayRingBuffer)
+	defer processMgr.CloseConfigSocket()
 	xrayClient := xray.NewClient(cfg.XtlsApiSocketPath)
 	defer xrayClient.Close()
 

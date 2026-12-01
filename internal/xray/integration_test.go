@@ -15,7 +15,8 @@ func TestRealCoreLifecycle(t *testing.T) {
 	}
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "api.sock")
-	p := &ProcessManager{execPath: core, assetDir: dir, configPath: filepath.Join(dir, "run", "config.json")}
+	p := &ProcessManager{execPath: core, assetDir: dir}
+	defer p.CloseConfigSocket()
 	cfg := GenerateApiConfig(map[string]interface{}{
 		"inbounds": []interface{}{map[string]interface{}{
 			"tag": "ss2022", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",

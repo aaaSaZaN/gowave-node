@@ -16,7 +16,8 @@ import time
 import urllib.request
 
 mode = sys.argv[1] if len(sys.argv) > 1 else 'native'
-candidate = pathlib.Path(os.environ.get('GOWAVE_NODE_SMOKE_CANDIDATE', '/candidate'))
+file_mode = len(sys.argv) > 2 and sys.argv[2] == 'file'
+candidate = pathlib.Path(os.environ.get('GOWAVE_NODE_SMOKE_CANDIDATE', '/candidate')).resolve()
 root = pathlib.Path(tempfile.mkdtemp(prefix='node-smoke-'))
 processes = []
 def command(*args):
@@ -39,6 +40,11 @@ try:
     token = (token_body+b'.'+encode(signing)).decode()
     port = free_port()
     environment = dict(os.environ, SECRET_KEY=base64.b64encode(json.dumps(payload).encode()).decode(), NODE_PORT=str(port), GOWAVE_NODE_RUNTIME_DIR=str(root/'run'), XTLS_API_SOCKET_PATH=str(root/'api.sock'), INTERNAL_SOCKET_PATH='smoke-'+root.name, INTERNAL_REST_TOKEN=os.urandom(32).hex(), XRAY_S6_SERVICE_DIR=str(root/'no-s6'), XRAY_CORE_PATH=str(candidate/'rw-core'))
+    environment.pop('GOWAVE_NODE_XRAY_CONFIG_PATH', None)
+    config_path = root/'custom-config'/'xray.json'
+    if file_mode:
+        location = str(config_path.parent) + '/' if mode == 's6' else str(config_path)
+        (root/'.env').write_text(f'GOWAVE_NODE_XRAY_CONFIG_PATH={location}\n')
     if mode == 's6':
         service = root/'services'/'xray'
         service.mkdir(parents=True)
@@ -52,7 +58,7 @@ try:
             if time.monotonic()>deadline: raise TimeoutError('s6 control missing')
             time.sleep(.05)
         environment['XRAY_S6_SERVICE_DIR'] = str(service)
-    processes.append(subprocess.Popen([str(candidate/'gowave-node')],env=environment,cwd=candidate))
+    processes.append(subprocess.Popen([str(candidate/'gowave-node')],env=environment,cwd=root))
     context = ssl.create_default_context(cafile=str(root/'ca.crt'))
     context.check_hostname = False
     context.load_cert_chain(str(root/'node.crt'),str(root/'node.key'))
@@ -75,6 +81,18 @@ try:
     configuration = {'internals': {'hashes': {'emptyConfig':'smoke','inbounds':[{'tag':'in','hash':'0000000000000000','usersCount':0}]}}, 'xrayConfig': {'inbounds':[{'tag':'in','listen':'127.0.0.1','port':free_port(),'protocol':'vless','settings':{'clients':[],'decryption':'none'}}], 'outbounds':[{'tag':'direct','protocol':'freedom'}]}}
     started = call('xray/start',configuration)
     assert started['isStarted'], started
+    invalid = json.loads(json.dumps(configuration))
+    invalid['internals']['forceRestart'] = True
+    invalid['xrayConfig']['outbounds'][0]['protocol'] = 'smoke-invalid-protocol'
+    rejected = call('xray/start',invalid)
+    assert not rejected['isStarted'] and 'smoke-invalid-protocol' in rejected['error'], rejected
+    assert call('xray/healthcheck')['xrayInternalStatusCached']
+    assert not (root/'run'/'xray.json').exists()
+    assert not list((root/'run').glob('.xray-validate-*'))
+    if file_mode:
+        assert config_path.stat().st_mode & 0o777 == 0o600
+        assert json.loads(config_path.read_text())['outbounds'][0]['protocol'] == 'freedom'
+        assert list(config_path.parent.iterdir()) == [config_path]
     user_id = '00000000-0000-4000-8000-000000000001'
     added = call('handler/add-user',{'data':[{'type':'vless','tag':'in','username':'00123','uuid':user_id,'flow':''}],'hashData':{'vlessUuid':user_id}})
     assert added['success'], added
@@ -91,7 +109,7 @@ try:
             except FileNotFoundError: pass
         print(json.dumps({'nodeRSSKiB': int(rss(node_pid)), 'coreRSSKiB': [int(rss(pid)) for pid in children]}), flush=True)
     assert call('xray/stop')['isStopped']
-    print(mode+' HTTPS, compressed config, core readiness, user mutation, stats and shutdown passed',flush=True)
+    print(mode+(' file' if file_mode else ' socket')+' HTTPS, rejected config, core readiness, user mutation, stats and shutdown passed',flush=True)
 finally:
     for process in reversed(processes):
         process.terminate()

@@ -53,3 +53,24 @@ func TestRandomTokensDiffer(t *testing.T) {
 		t.Fatal("invalid random token")
 	}
 }
+
+func TestResolveXrayConfigPath(t *testing.T) {
+	dir := t.TempDir()
+	newDir := filepath.Join(dir, "new")
+	for input, want := range map[string]string{
+		"":               "",
+		dir:              filepath.Join(dir, "xray.json"),
+		newDir + "/":     filepath.Join(newDir, "xray.json"),
+		newDir + ".json": newDir + ".json",
+	} {
+		got, err := resolveXrayConfigPath(input)
+		if err != nil || got != want {
+			t.Errorf("path %q: got %q, want %q (error: %v)", input, got, want, err)
+		}
+	}
+	for _, invalid := range []string{"relative.json", newDir} {
+		if _, err := resolveXrayConfigPath(invalid); err == nil {
+			t.Errorf("accepted invalid path %q", invalid)
+		}
+	}
+}

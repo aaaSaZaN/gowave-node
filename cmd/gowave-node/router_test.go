@@ -98,7 +98,7 @@ func TestOriginalRoutesAndResponseContracts(t *testing.T) {
 		}
 		t.Setenv("XRAY_LOCATION_ASSET", dir)
 		t.Setenv("CUSTOM_CORE_URL", "https://example.invalid/local-xray")
-		localProcess := xray.NewProcessManager(dir, ring)
+		localProcess := xray.NewProcessManager(dir, "", ring)
 		localController := xray.NewController(cfg, state, localProcess, client, plugins, func() interface{} { return stats.GetSystemCombined(nil) }, AppVersion)
 		localRouter := newRouter(authentication, localController, stats.NewStatsService(client, nil, plugins), handler.NewService(client, state, plugins), plugins, state, localProcess, internalapi.NewServer(cfg, state, plugins, localProcess, ring, ring), ring, ring)
 		request := httptest.NewRequest(http.MethodPost, "/node/updates/apply", strings.NewReader(`{"type":"core","downloadUrl":"https://example.invalid/panel-xray"}`))

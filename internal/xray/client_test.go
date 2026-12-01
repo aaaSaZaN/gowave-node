@@ -56,6 +56,12 @@ func TestCoreExitIsReaped(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &ProcessManager{execPath: core, assetDir: dir, configPath: filepath.Join(dir, "run", "config.json")}
+	if err := os.Mkdir(filepath.Dir(p.configPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(p.configPath), 0755); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Start(map[string]interface{}{}); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +79,10 @@ func TestCoreExitIsReaped(t *testing.T) {
 	info, err := os.Stat(p.configPath)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("private configuration: %v %v", info, err)
+	}
+	parent, err := os.Stat(filepath.Dir(p.configPath))
+	if err != nil || parent.Mode().Perm() != 0755 {
+		t.Fatalf("configuration parent permissions changed: %v %v", parent, err)
 	}
 }
 func TestCleanupPreservesRegularFiles(t *testing.T) {
