@@ -381,7 +381,7 @@ func EnsureCore(targetPath, assetDir string) (string, error) {
 	if targetPath != "" {
 		if fi, err := os.Stat(targetPath); err == nil && !fi.IsDir() {
 			if err := EnsureGeodata(assetDir); err != nil {
-				return "", err
+				return targetPath, err
 			}
 			return targetPath, nil
 		}
@@ -427,7 +427,7 @@ func EnsureCore(targetPath, assetDir string) (string, error) {
 	}
 
 	if err := EnsureGeodata(assetDir); err != nil {
-		return "", err
+		return targetPath, err
 	}
 
 	fmt.Printf("[CORE] Successfully installed Xray core to %s!\n", targetPath)
@@ -453,6 +453,7 @@ func EnsureGeodata(targetDirs ...string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
+	var assets []geodataAsset
 	for _, name := range []string{"geoip.dat", "geosite.dat"} {
 		target := filepath.Join(dir, name)
 		raw := geodataURL(name)
@@ -464,13 +465,7 @@ func EnsureGeodata(targetDirs ...string) error {
 			continue
 		}
 		if raw != "" {
-			data, err := downloadFileBytes(raw)
-			if err != nil {
-				return fmt.Errorf("prepare %s: %w", name, err)
-			}
-			if err := writeGeodata(dir, name, data); err != nil {
-				return err
-			}
+			assets = append(assets, geodataAsset{URL: raw, File: name})
 			continue
 		}
 		copied := false
@@ -490,76 +485,35 @@ func EnsureGeodata(targetDirs ...string) error {
 		if copied {
 			continue
 		}
-		raw = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/" + name
-		data, err := downloadFileBytes(raw)
-		if err != nil {
-			return fmt.Errorf("prepare %s: %w", name, err)
-		}
-		if len(data) <= 1024 {
-			return fmt.Errorf("invalid geodata %s", name)
-		}
-		if err := writeGeodata(dir, name, data); err != nil {
-			return err
-		}
+		assets = append(assets, geodataAsset{
+			File:        name,
+			URL:         "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/" + name,
+			minimumSize: 1024,
+		})
 	}
-	return nil
+	return refreshGeodata(dir, assets)
 }
 
 func RefreshGeodata(dir string) error {
-	data := make(map[string][]byte, 2)
+	var assets []geodataAsset
 	for _, name := range []string{"geoip.dat", "geosite.dat"} {
 		if raw := geodataURL(name); raw != "" {
-			file, err := downloadFileBytes(raw)
-			if err != nil {
-				return fmt.Errorf("update %s: %w", name, err)
-			}
-			data[name] = file
+			assets = append(assets, geodataAsset{URL: raw, File: name})
 		}
 	}
-	if len(data) == 0 {
+	if len(assets) == 0 {
 		return errors.New("set GEOIP_URL or GEOSITE_URL in .env")
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+	return refreshGeodata(dir, assets)
+}
+
+func refreshGeodata(dir string, assets []geodataAsset) error {
+	if len(assets) == 0 {
+		return nil
 	}
-	unlock, err := LockTarget(filepath.Join(dir, "geodata"))
+	finish, err := installGeodata(context.Background(), dir, assets)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	for _, name := range []string{"geoip.dat", "geosite.dat"} {
-		if file := data[name]; file != nil {
-			if err := writeGeodata(dir, name, file); err != nil {
-				return fmt.Errorf("update %s: %w", name, err)
-			}
-		}
-	}
-	return nil
-}
-
-func writeGeodata(dir, name string, data []byte) error {
-	f, err := os.CreateTemp(dir, ".geodata-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, err = f.Write(data)
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, 0644)
-	}
-	if err == nil {
-		err = os.Rename(tmp, filepath.Join(dir, name))
-	}
-	os.Remove(tmp)
-	return err
-}
-
-func downloadFileBytes(url string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	return fetchBytes(ctx, url, MaxArtifactSize)
+	return finish(true)
 }

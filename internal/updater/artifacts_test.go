@@ -18,6 +18,14 @@ import (
 )
 
 func TestConfiguredGeodata(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := io.WriteString(writer, "panel IP data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/releases/latest/download/geoip.dat":
@@ -26,6 +34,10 @@ func TestConfiguredGeodata(t *testing.T) {
 			io.WriteString(w, "custom IP data")
 		case "/geosite.dat":
 			io.WriteString(w, "custom site data")
+		case "/panel.dat.gz":
+			w.Write(compressed.Bytes())
+		case "/corrupt.dat.gz":
+			w.Write(compressed.Bytes()[:compressed.Len()-1])
 		default:
 			http.NotFound(w, r)
 		}
@@ -50,12 +62,6 @@ func TestConfiguredGeodata(t *testing.T) {
 			t.Fatalf("%s = %q, %v; want %q", name, data, err, want)
 		}
 	}
-	panel := map[string]any{"assets": []map[string]string{
-		{"file": "geoip.dat", "url": server.URL + "/missing"},
-	}}
-	if err := PrepareAssets(context.Background(), dir, panel); err != nil {
-		t.Fatal(err)
-	}
 	if err := EnsureGeodata(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +75,30 @@ func TestConfiguredGeodata(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFile("geoip.dat", "old IP data")
+
+	panel := map[string]any{"assets": []geodataAsset{
+		{File: "geoip.dat", URL: server.URL + "/panel.dat.gz"},
+		{File: "extra.dat", URL: server.URL + "/geosite.dat"},
+	}}
+	finish, err := PrepareAssets(context.Background(), dir, panel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFile("geoip.dat", "panel IP data")
+	checkFile("extra.dat", "custom site data")
+	if err := finish(false); err != nil {
+		t.Fatal(err)
+	}
+	checkFile("geoip.dat", "old IP data")
+	if _, err := os.Stat(filepath.Join(dir, "extra.dat")); !os.IsNotExist(err) {
+		t.Fatalf("new asset should be removed on rollback, got %v", err)
+	}
+	panel["assets"].([]geodataAsset)[1].URL = server.URL + "/corrupt.dat.gz"
+	if _, err := PrepareAssets(context.Background(), dir, panel); err == nil {
+		t.Fatal("accepted a truncated gzip asset")
+	}
+	checkFile("geoip.dat", "old IP data")
+
 	t.Setenv("GEOSITE_URL", server.URL+"/missing")
 	if err := RefreshGeodata(dir); err == nil {
 		t.Fatal("accepted a failed geosite download")
@@ -76,11 +106,23 @@ func TestConfiguredGeodata(t *testing.T) {
 	checkFile("geoip.dat", "old IP data")
 	checkFile("geosite.dat", "local sites")
 	t.Setenv("GEOSITE_URL", server.URL+"/geosite.dat")
+	t.Setenv("GEOIP_URL", server.URL+"/panel.dat.gz")
 	if err := RefreshGeodata(dir); err != nil {
 		t.Fatal(err)
 	}
-	checkFile("geoip.dat", "custom IP data")
+	checkFile("geoip.dat", "panel IP data")
 	checkFile("geosite.dat", "custom site data")
+}
+
+func TestPrepareAssetsRejectsInvalidTargets(t *testing.T) {
+	for _, file := range []string{"../geoip.dat", "sub/geoip.dat", "rw-core", "xray.json"} {
+		t.Run(file, func(t *testing.T) {
+			config := map[string]any{"assets": []geodataAsset{{File: file}}}
+			if _, err := PrepareAssets(context.Background(), t.TempDir(), config); err == nil || !strings.Contains(err.Error(), "plain .dat filename") {
+				t.Fatalf("invalid target %q returned %v", file, err)
+			}
+		})
+	}
 }
 
 func TestLocalCoreDownload(t *testing.T) {

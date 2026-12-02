@@ -21,19 +21,19 @@ func TestLocalCoreTakesPrecedenceOverPanelCore(t *testing.T) {
 	geodata := map[string]interface{}{
 		"core": map[string]interface{}{"url": "https://example.invalid/panel-core", "sha256": "invalid"},
 	}
-	if err := process.Prepare(context.Background(), geodata); err != nil {
+	if _, err := process.Prepare(context.Background(), geodata); err != nil {
 		t.Fatal(err)
 	}
 	if process.pendingCore != local || !process.pendingCustom {
 		t.Fatalf("expected the installed local core, got %q (custom=%v)", process.pendingCore, process.pendingCustom)
 	}
 	geodata["assets"] = []map[string]interface{}{{"file": "../asset"}}
-	if err := process.Prepare(context.Background(), geodata); err == nil {
+	if _, err := process.Prepare(context.Background(), geodata); err == nil {
 		t.Fatal("local override skipped panel asset validation")
 	}
 	process.localCoreURL = ""
 	delete(geodata, "assets")
-	if err := process.Prepare(context.Background(), geodata); err == nil {
+	if _, err := process.Prepare(context.Background(), geodata); err == nil {
 		t.Fatal("expected panel core validation after removing local override")
 	}
 }

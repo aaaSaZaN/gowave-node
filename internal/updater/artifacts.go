@@ -33,6 +33,22 @@ var HTTPClient = &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(req 
 }}
 
 func fetchBytes(ctx context.Context, raw string, limit int64) ([]byte, error) {
+	res, err := fetchArtifact(ctx, raw, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 || int64(len(b)) > limit {
+		return nil, errors.New("empty or oversized artifact")
+	}
+	return b, nil
+}
+
+func fetchArtifact(ctx context.Context, raw string, limit int64) (*http.Response, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, errors.New("artifact URL must use HTTPS")
@@ -46,21 +62,15 @@ func fetchBytes(ctx context.Context, raw string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		res.Body.Close()
 		return nil, fmt.Errorf("download HTTP %d", res.StatusCode)
 	}
 	if res.ContentLength > limit {
+		res.Body.Close()
 		return nil, errors.New("artifact too large")
 	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) == 0 || int64(len(b)) > limit {
-		return nil, errors.New("empty or oversized artifact")
-	}
-	return b, nil
+	return res, nil
 }
 func checksumFromManifest(data []byte, name string) (string, error) {
 	for _, line := range strings.Split(string(data), "\n") {
@@ -194,44 +204,6 @@ func PrepareCore(ctx context.Context, target string, geodata interface{}) (strin
 		return "", err
 	}
 	return path, nil
-}
-func PrepareAssets(ctx context.Context, dir string, geodata interface{}) error {
-	raw, err := json.Marshal(geodata)
-	if err != nil {
-		return err
-	}
-	var cfg struct {
-		Assets []struct {
-			URL  string `json:"url"`
-			File string `json:"file"`
-		} `json:"assets"`
-	}
-	if err = json.Unmarshal(raw, &cfg); err != nil {
-		return err
-	}
-	for _, a := range cfg.Assets {
-		if a.File == "" || a.File == "." || a.File == ".." || filepath.Base(a.File) != a.File || strings.ContainsAny(a.File, "/\\") {
-			return errors.New("asset must be a plain file name")
-		}
-		if geodataURL(a.File) != "" {
-			continue
-		}
-		target := filepath.Join(dir, a.File)
-		if fi, err := os.Stat(target); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
-			continue
-		}
-		data, err := fetchBytes(ctx, a.URL, MaxArtifactSize)
-		if err != nil {
-			return err
-		}
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-		if err := writeGeodata(dir, a.File, data); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 func Backup(target, suffix string) error {
 	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {

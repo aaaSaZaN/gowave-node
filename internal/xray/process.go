@@ -141,10 +141,14 @@ func NewProcessManager(serviceDir, configPath string, ringBuffer *logger.RingBuf
 		if dir := os.Getenv("XRAY_LOCATION_ASSET"); dir != "" {
 			targetAssets = dir
 		}
-		if downloaded, err := updater.EnsureCore(targetPath, targetAssets); err == nil && downloaded != "" {
+		downloaded, err := updater.EnsureCore(targetPath, targetAssets)
+		if downloaded != "" {
 			execPath = downloaded
 			assetDir = assetDirectory(execPath)
-		} else {
+		}
+		if err != nil && downloaded != "" {
+			log.Printf("[CORE] geodata preparation failed: %v", err)
+		} else if err != nil {
 			log.Printf("[CORE] Warning: Xray core not found and auto-download failed: %v", err)
 		}
 	} else if execPath != "" {
@@ -238,7 +242,7 @@ func GeodataDirectory() (string, error) {
 }
 
 // Prepare is called with the controller's state.Operation gate held.
-func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) error {
+func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) (func(bool) error, error) {
 	p.mu.Lock()
 	execPath, assetDir, pendingCore := p.execPath, p.assetDir, p.pendingCore
 	p.mu.Unlock()
@@ -249,13 +253,13 @@ func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) error
 			log.Printf("[XRAY] Ignoring panel core because CUSTOM_CORE_URL is set")
 		}
 		if err := p.ensureLocalCore(ctx, execPath); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		var err error
 		candidate, err = updater.PrepareCore(ctx, execPath, geodata)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if cfg, ok := geodata.(map[string]interface{}); ok {
 			pendingCustom = cfg["core"] != nil
@@ -264,11 +268,16 @@ func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) error
 	if pendingCore != "" && pendingCore != execPath && pendingCore != execPath+".stock" {
 		os.Remove(pendingCore)
 	}
+	finish, err := updater.PrepareAssets(ctx, assetDir, geodata)
+	if err != nil && candidate != "" && candidate != execPath && candidate != execPath+".stock" {
+		os.Remove(candidate)
+		candidate = ""
+	}
 	p.mu.Lock()
 	p.pendingCore = candidate
 	p.pendingCustom = pendingCustom
 	p.mu.Unlock()
-	return updater.PrepareAssets(ctx, assetDir, geodata)
+	return finish, err
 }
 
 func (p *ProcessManager) ensureLocalCore(ctx context.Context, path string) error {

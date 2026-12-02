@@ -149,9 +149,18 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("[XRAY] Core health or configuration requires restart...")
 	}
-	if err := c.process.Prepare(r.Context(), req.XrayConfig["geodata"]); err != nil {
+	finishGeodata, err := c.process.Prepare(r.Context(), req.XrayConfig["geodata"])
+	if err != nil {
 		c.startResponse(w, r, false, err)
 		return
+	}
+	keepGeodata := false
+	if finishGeodata != nil {
+		defer func() {
+			if err := finishGeodata(keepGeodata); err != nil {
+				log.Printf("[XRAY] finish geodata update: %v", err)
+			}
+		}()
 	}
 	full := GenerateApiConfig(req.XrayConfig, TorrentBlockerState{Enabled: enabled, IncludeRuleTags: tags, RulePosition: position}, InternalConfig{SocketPath: c.cfg.InternalSocketPath, Token: c.cfg.InternalRestToken, XtlsApiSocketPath: c.cfg.XtlsApiSocketPath}, updater.HasNetAdmin())
 	if err := c.process.ValidateConfig(r.Context(), full); err != nil {
@@ -228,6 +237,7 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Unlock()
 	c.process.CommitActivation()
+	keepGeodata = true
 	c.plugin.RunPostStart(req.Internals.Metadata)
 	c.startResponse(w, r, true, nil)
 }
