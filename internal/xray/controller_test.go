@@ -1,14 +1,22 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/aaaSaZaN/gowave-node/internal/config"
+	"github.com/aaaSaZaN/gowave-node/internal/plugin"
+	"github.com/aaaSaZaN/gowave-node/internal/updater"
 )
 
 func TestLocalCoreTakesPrecedenceOverPanelCore(t *testing.T) {
@@ -198,5 +206,95 @@ func TestCommitActivationBackupCleanup(t *testing.T) {
 		if !activated && err != nil {
 			t.Fatalf("unrelated backup removed: %v", err)
 		}
+	}
+}
+
+func TestHandleStartDownloadsGeodataWithoutHoldingOperationLock(t *testing.T) {
+	startedDownload := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(startedDownload)
+		<-releaseDownload
+		http.Error(w, "boom", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	prevClient := updater.HTTPClient
+	updater.HTTPClient = server.Client()
+	defer func() { updater.HTTPClient = prevClient }()
+
+	var logBuf bytes.Buffer
+	prevLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevLogOut)
+
+	dir := t.TempDir()
+	core := filepath.Join(dir, "rw-core")
+	if err := os.WriteFile(core, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	state := NewStateManager()
+	process := &ProcessManager{execPath: core, assetDir: dir}
+	controller := NewController(&config.Config{}, state, process, NewClient(filepath.Join(dir, "api.sock")), plugin.NewService(nil), func() interface{} { return nil }, "test")
+
+	var req StartXrayRequest
+	req.Internals.Hashes = HashesInfo{EmptyConfig: "h1", Inbounds: []InboundHashInfo{}}
+	req.XrayConfig = map[string]interface{}{
+		"geodata": map[string]interface{}{
+			"assets": []map[string]string{{"file": "geoip.dat", "url": server.URL + "/geoip.dat"}},
+		},
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec1 := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		controller.HandleStart(rec1, httptest.NewRequest(http.MethodPost, "/node/xray/start", bytes.NewReader(body)))
+	}()
+
+	select {
+	case <-startedDownload:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for geodata download to start")
+	}
+
+	if !state.Operation.TryRLock() {
+		close(releaseDownload)
+		<-done
+		t.Fatal("state.Operation read lock blocked during geodata download")
+	}
+	state.Operation.RUnlock()
+
+	if !state.Operation.TryLock() {
+		close(releaseDownload)
+		<-done
+		t.Fatal("state.Operation write lock blocked during geodata download")
+	}
+	state.Operation.Unlock()
+
+	rec2 := httptest.NewRecorder()
+	controller.HandleStart(rec2, httptest.NewRequest(http.MethodPost, "/node/xray/start", bytes.NewReader(body)))
+	if !strings.Contains(rec2.Body.String(), "Request already in progress") {
+		close(releaseDownload)
+		<-done
+		t.Fatalf("expected concurrent start rejection, got: %s", rec2.Body.String())
+	}
+
+	close(releaseDownload)
+	<-done
+
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "download geodata geoip.dat") {
+		t.Fatalf("unexpected start response: status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "Failed to prepare core or geodata") {
+		t.Fatalf("expected prepare failure to be logged, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "another start request is already in progress") {
+		t.Fatalf("expected concurrent start rejection to be logged, got:\n%s", logs)
 	}
 }

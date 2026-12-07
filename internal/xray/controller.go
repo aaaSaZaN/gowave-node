@@ -100,6 +100,7 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	if c.isXrayStartedProcessing {
 		c.mu.Unlock()
+		log.Printf("[XRAY] Ignoring start request: another start request is already in progress")
 		c.startResponse(w, r, false, errors.New("Request already in progress"))
 		return
 	}
@@ -112,20 +113,24 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	}()
 	var req StartXrayRequest
 	if err := apiutil.Decode(r, &req); err != nil {
+		log.Printf("[XRAY] Invalid start request: %v", err)
 		apiutil.Error(w, r, 400, "E000", err)
 		return
 	}
 	c.state.Operation.Lock()
-	defer c.state.Operation.Unlock()
 	if err := r.Context().Err(); err != nil {
+		c.state.Operation.Unlock()
+		log.Printf("[XRAY] Start request canceled before acquiring lock: %v", err)
 		apiutil.Error(w, r, 408, "E000", err)
 		return
 	}
 	if err := c.integrations.Sync(r.Context(), req.Internals.Integrations, req.Internals.Metadata); err != nil {
+		c.state.Operation.Unlock()
+		log.Printf("[XRAY] Integration sync failed: %v", err)
 		c.startResponse(w, r, false, err)
 		return
 	}
-	enabled, tags, position, revision := c.plugin.TorrentConfig()
+	_, _, _, revision := c.plugin.TorrentConfig()
 	c.mu.Lock()
 	online := c.isXrayOnline
 	oldRevision := c.pluginRevision
@@ -135,11 +140,13 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 		_, err := c.client.GetSysStats(ctx)
 		cancel()
 		if err == nil && !c.state.IsNeedRestartCore(req.Internals.Hashes) {
+			c.state.Operation.Unlock()
 			log.Printf("[XRAY] Core is running and configuration unchanged, restart skipped")
 			c.startResponse(w, r, true, nil)
 			return
 		}
 	}
+	c.state.Operation.Unlock()
 	// Release temporary configuration allocations after a restart attempt.
 	defer debug.FreeOSMemory()
 	if req.Internals.ForceRestart {
@@ -149,8 +156,26 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("[XRAY] Core health or configuration requires restart...")
 	}
-	finishGeodata, err := c.process.Prepare(r.Context(), req.XrayConfig["geodata"])
+	// Download and stage external artifacts outside state.Operation so user
+	// mutations and stop requests stay responsive during network I/O.
+	prepared, err := c.process.StagePrepare(r.Context(), req.XrayConfig["geodata"])
 	if err != nil {
+		log.Printf("[XRAY] Failed to prepare core or geodata: %v", err)
+		c.startResponse(w, r, false, err)
+		return
+	}
+	defer prepared.Discard()
+	c.state.Operation.Lock()
+	defer c.state.Operation.Unlock()
+	if err := r.Context().Err(); err != nil {
+		log.Printf("[XRAY] Start request canceled before applying configuration: %v", err)
+		apiutil.Error(w, r, 408, "E000", err)
+		return
+	}
+	enabled, tags, position, revision := c.plugin.TorrentConfig()
+	finishGeodata, err := prepared.Apply()
+	if err != nil {
+		log.Printf("[XRAY] Failed to apply prepared core or geodata: %v", err)
 		c.startResponse(w, r, false, err)
 		return
 	}
@@ -169,6 +194,7 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := c.process.Stop(); err != nil {
+		log.Printf("[XRAY] Failed to stop running core: %v", err)
 		c.startResponse(w, r, false, err)
 		return
 	}
@@ -177,16 +203,19 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 	c.mu.Unlock()
 	c.client.Close()
 	if err := c.plugin.RunPreStart(); err != nil {
+		log.Printf("[XRAY] Pre-start hook failed: %v", err)
 		c.startResponse(w, r, false, err)
 		return
 	}
 	if err := cleanupInboundSockets(full); err != nil {
+		log.Printf("[XRAY] Failed to clean inbound sockets: %v", err)
 		c.startResponse(w, r, false, err)
 		return
 	}
 	c.state.ExtractUsersFromConfig(req.Internals.Hashes, full)
 	if err := c.process.Start(full); err != nil {
 		if stopErr := c.process.Stop(); stopErr != nil {
+			log.Printf("[XRAY] Failed to stop core after start error: %v", stopErr)
 			c.startResponse(w, r, false, errors.Join(err, stopErr))
 			return
 		}
@@ -212,6 +241,7 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 			_ = c.process.Stop()
 			c.state.Invalidate()
 			_ = c.process.RollbackActivation()
+			log.Printf("[XRAY] Core exited before becoming ready")
 			c.startResponse(w, r, false, errors.New("Xray Core exited before becoming ready"))
 			return
 		}
@@ -220,6 +250,7 @@ func (c *Controller) HandleStart(w http.ResponseWriter, r *http.Request) {
 			_ = c.process.Stop()
 			c.state.Invalidate()
 			_ = c.process.RollbackActivation()
+			log.Printf("[XRAY] Core did not become ready: %v", ctx.Err())
 			c.startResponse(w, r, false, ctx.Err())
 			return
 		case <-ticker.C:
@@ -245,6 +276,7 @@ func (c *Controller) HandleStop(w http.ResponseWriter, r *http.Request) {
 	c.state.Operation.Lock()
 	defer c.state.Operation.Unlock()
 	if err := r.Context().Err(); err != nil {
+		log.Printf("[XRAY] Stop request canceled before acquiring lock: %v", err)
 		apiutil.Error(w, r, 408, "E000", err)
 		return
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,25 +22,104 @@ const NodeRepository = "aaaSaZaN/gowave-node"
 const CoreRepository = "XTLS/Xray-core"
 const MaxArtifactSize int64 = 128 * 1024 * 1024
 
-// HTTPClient is shared so redirects retain HTTPS and downloads have a deadline.
-var HTTPClient = &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-	if req.URL.Scheme != "https" {
-		return errors.New("artifact redirect must use HTTPS")
+var (
+	errArtifactRedirectHTTPS = errors.New("artifact redirect must use HTTPS")
+	errTooManyRedirects      = errors.New("too many redirects")
+	errDownloadStalled       = errors.New("download stalled")
+	artifactStallTimeout     = 15 * time.Second
+)
+
+type httpStatusError struct {
+	code int
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("download HTTP %d", e.code)
+}
+
+func newArtifactTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout: 8 * time.Second,
+		}).DialContext,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
-	if len(via) > 10 {
-		return errors.New("too many redirects")
+}
+
+// HTTPClient is shared so redirects retain HTTPS, downloads have deadlines,
+// and half-open HTTP/2 connections are never reused across retries.
+var HTTPClient = &http.Client{
+	Timeout:   3 * time.Minute,
+	Transport: newArtifactTransport(),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return errArtifactRedirectHTTPS
+		}
+		if len(via) > 10 {
+			return errTooManyRedirects
+		}
+		return nil
+	},
+}
+
+type idleCancelReader struct {
+	r       io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+	lastErr error
+}
+
+func newIdleCancelReader(r io.Reader, timeout time.Duration, cancel context.CancelCauseFunc) *idleCancelReader {
+	if timeout <= 0 {
+		return &idleCancelReader{r: r}
 	}
-	return nil
-}}
+	return &idleCancelReader{
+		r:       r,
+		timeout: timeout,
+		timer:   time.AfterFunc(timeout, func() { cancel(errDownloadStalled) }),
+	}
+}
+
+func (i *idleCancelReader) Read(p []byte) (int, error) {
+	if i.timer != nil {
+		i.timer.Reset(i.timeout)
+	}
+	n, err := i.r.Read(p)
+	if n > 0 && i.timer != nil {
+		i.timer.Reset(i.timeout)
+	}
+	if err != nil && err != io.EOF {
+		i.lastErr = err
+	}
+	return n, err
+}
+
+func (i *idleCancelReader) Stop() {
+	if i.timer != nil {
+		i.timer.Stop()
+	}
+}
 
 func fetchBytes(ctx context.Context, raw string, limit int64) ([]byte, error) {
-	res, err := fetchArtifact(ctx, raw, limit)
+	readCtx, cancelRead := context.WithCancelCause(ctx)
+	defer cancelRead(nil)
+	res, err := fetchArtifact(readCtx, raw, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	body := newIdleCancelReader(res.Body, artifactStallTimeout, cancelRead)
+	defer body.Stop()
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
+		if errors.Is(context.Cause(readCtx), errDownloadStalled) {
+			return nil, fmt.Errorf("%w: %v", errDownloadStalled, err)
+		}
 		return nil, err
 	}
 	if len(b) == 0 || int64(len(b)) > limit {
@@ -49,6 +129,10 @@ func fetchBytes(ctx context.Context, raw string, limit int64) ([]byte, error) {
 }
 
 func fetchArtifact(ctx context.Context, raw string, limit int64) (*http.Response, error) {
+	return fetchArtifactConditional(ctx, raw, limit, "", "")
+}
+
+func fetchArtifactConditional(ctx context.Context, raw string, limit int64, etag, lastModified string) (*http.Response, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, errors.New("artifact URL must use HTTPS")
@@ -58,13 +142,25 @@ func fetchArtifact(ctx context.Context, raw string, limit int64) (*http.Response
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "gowave-node")
+	conditional := false
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+		conditional = true
+	}
+	if lastModified != "" {
+		req.Header.Set("If-Modified-Since", lastModified)
+		conditional = true
+	}
 	res, err := HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if res.StatusCode != 200 {
+	if conditional && res.StatusCode == http.StatusNotModified {
+		return res, nil
+	}
+	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
-		return nil, fmt.Errorf("download HTTP %d", res.StatusCode)
+		return nil, httpStatusError{code: res.StatusCode}
 	}
 	if res.ContentLength > limit {
 		res.Body.Close()

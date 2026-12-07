@@ -244,12 +244,28 @@ func validUpdateTarget(kind, version, downloadURL string) bool {
 	return false
 }
 
+func requestTimeout(timeout time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			defer func() {
+				cancel()
+				if ctx.Err() == context.DeadlineExceeded && ww.Status() == 0 {
+					ww.WriteHeader(http.StatusGatewayTimeout)
+				}
+			}()
+			next.ServeHTTP(ww, r.WithContext(ctx))
+		})
+	}
+}
+
 func newRouter(authMgr *auth.AuthManager, xrayCtrl *xray.Controller, statsSvc *stats.StatsService, handlerSvc *handler.Service, pluginSvc *plugin.Service, stateMgr *xray.StateManager, processMgr *xray.ProcessManager, internalServer *internalapi.Server, xrayRingBuffer, nodeRingBuffer *logger.RingBuffer) chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(requestTimeout(60 * time.Second))
 	r.Use(apiutil.Decompress)
 
 	r.Route("/node", func(r chi.Router) {

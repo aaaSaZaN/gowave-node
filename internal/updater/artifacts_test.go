@@ -7,14 +7,20 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestConfiguredGeodata(t *testing.T) {
@@ -433,5 +439,261 @@ func TestCommitUpdateRemovesBackups(t *testing.T) {
 		if _, err := os.Stat(target + suffix); err != nil {
 			t.Errorf("%s removed: %v", suffix, err)
 		}
+	}
+}
+
+func TestArtifactTransportDisablesKeepAlivesAndBoundsTimeouts(t *testing.T) {
+	tr, ok := HTTPClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", HTTPClient.Transport)
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("artifact transport must disable keep-alives to avoid poisoned HTTP/2 reuse")
+	}
+	if tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 10*time.Second {
+		t.Fatalf("unexpected ResponseHeaderTimeout: %v", tr.ResponseHeaderTimeout)
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > 10*time.Second {
+		t.Fatalf("unexpected TLSHandshakeTimeout: %v", tr.TLSHandshakeTimeout)
+	}
+}
+
+func TestPrepareAssetsConditionalAndCachedFallback(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("v1")
+	var lastINM, lastIMS atomic.Value
+	lastINM.Store("")
+	lastIMS.Store("")
+	var truncatedGzip bytes.Buffer
+	gw := gzip.NewWriter(&truncatedGzip)
+	_, _ = io.WriteString(gw, "gzip payload")
+	_ = gw.Close()
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastINM.Store(r.Header.Get("If-None-Match"))
+		lastIMS.Store(r.Header.Get("If-Modified-Since"))
+		if r.URL.Path == "/other.dat" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		switch mode.Load().(string) {
+		case "v1":
+			w.Header().Set("ETag", `"etag-v1"`)
+			w.Header().Set("Last-Modified", "Mon, 01 Dec 2026 00:00:00 GMT")
+			_, _ = io.WriteString(w, "geoip-v1")
+		case "304":
+			if r.Header.Get("If-None-Match") == `"etag-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			t.Errorf("expected conditional If-None-Match header, got %q", r.Header.Get("If-None-Match"))
+			w.WriteHeader(http.StatusOK)
+		case "v2":
+			w.Header().Set("ETag", `"etag-v2"`)
+			_, _ = io.WriteString(w, "geoip-v2")
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "stall":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("part"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		case "404":
+			http.NotFound(w, r)
+		case "corrupt":
+			_, _ = w.Write(truncatedGzip.Bytes()[:truncatedGzip.Len()-2])
+		}
+	}))
+	defer server.Close()
+
+	prevClient := HTTPClient
+	prevStall := geodataStallTimeout
+	prevBudget := geodataPrepareTimeout
+	HTTPClient = server.Client()
+	geodataStallTimeout = 80 * time.Millisecond
+	geodataPrepareTimeout = 2 * time.Second
+	defer func() {
+		HTTPClient = prevClient
+		geodataStallTimeout = prevStall
+		geodataPrepareTimeout = prevBudget
+	}()
+
+	dir := t.TempDir()
+	cfg := map[string]any{"assets": []geodataAsset{{File: "geoip.dat", URL: server.URL + "/geoip.dat"}}}
+	readGeo := func() string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, "geoip.dat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	// 1. Initial download + commit saves state.
+	finish, err := PrepareAssets(context.Background(), dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readGeo(); got != "geoip-v1" {
+		t.Fatalf("got %q, want geoip-v1", got)
+	}
+
+	// 2. Same URL triggers conditional GET and handles 304 without rewriting file.
+	mode.Store("304")
+	finish, err = PrepareAssets(context.Background(), dir, cfg)
+	if err != nil {
+		t.Fatalf("304 failed: %v", err)
+	}
+	if finish != nil {
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if lastINM.Load().(string) != `"etag-v1"` || lastIMS.Load().(string) != "Mon, 01 Dec 2026 00:00:00 GMT" {
+		t.Fatalf("unexpected conditional headers: inm=%q ims=%q", lastINM.Load(), lastIMS.Load())
+	}
+
+	// 3. Rollback restores both file and previous ETag metadata.
+	mode.Store("v2")
+	finish, err = PrepareAssets(context.Background(), dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readGeo(); got != "geoip-v2" {
+		t.Fatalf("staged got %q, want geoip-v2", got)
+	}
+	if err := finish(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := readGeo(); got != "geoip-v1" {
+		t.Fatalf("after rollback got %q, want geoip-v1", got)
+	}
+	if state := loadGeodataState(dir); state["geoip.dat"].ETag != `"etag-v1"` {
+		t.Fatalf("rollback corrupted metadata: %+v", state["geoip.dat"])
+	}
+
+	// 4. Transient 503 and mid-body stall reuse cached same-URL file.
+	for _, transientMode := range []string{"503", "stall"} {
+		mode.Store(transientMode)
+		finish, err = PrepareAssets(context.Background(), dir, cfg)
+		if err != nil {
+			t.Fatalf("%s should fall back to cached file, got: %v", transientMode, err)
+		}
+		if finish != nil {
+			_ = finish(true)
+		}
+		if got := readGeo(); got != "geoip-v1" {
+			t.Fatalf("%s altered cached file: %q", transientMode, got)
+		}
+	}
+
+	// 5. Non-transient 404 and truncated gzip fail hard even when cached.
+	for _, hardMode := range []string{"404", "corrupt"} {
+		mode.Store(hardMode)
+		if _, err := PrepareAssets(context.Background(), dir, cfg); err == nil {
+			t.Fatalf("%s should not fall back to cached file", hardMode)
+		}
+	}
+
+	// 6. Changed URL failing with 503 fails hard.
+	changedCfg := map[string]any{"assets": []geodataAsset{{File: "geoip.dat", URL: server.URL + "/other.dat"}}}
+	if _, err := PrepareAssets(context.Background(), dir, changedCfg); err == nil {
+		t.Fatal("changed URL must not fall back to previous URL's cache")
+	}
+
+	// 7. Parent context cancellation fails hard.
+	mode.Store("stall")
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := PrepareAssets(canceled, dir, cfg); err == nil {
+		t.Fatal("canceled parent context must fail")
+	}
+}
+
+func TestArtifactHTTPClientNeverReusesBlackholedHTTP2Conn(t *testing.T) {
+	var reqCount atomic.Int64
+	var seenProto atomic.Value
+	seenProto.Store("")
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProto.Store(r.Proto)
+		if reqCount.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "fresh-h2-data")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	var accepts atomic.Int64
+	var heldMu sync.Mutex
+	var held []net.Conn
+	defer func() {
+		heldMu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		heldMu.Unlock()
+	}()
+	go func() {
+		target := srv.Listener.Addr().String()
+		for {
+			clientConn, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			upConn, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = clientConn.Close()
+				continue
+			}
+			heldMu.Lock()
+			held = append(held, clientConn, upConn)
+			heldMu.Unlock()
+			go io.Copy(upConn, clientConn)
+			go io.Copy(clientConn, upConn)
+		}
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr := newArtifactTransport()
+	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}
+	tr.ResponseHeaderTimeout = 150 * time.Millisecond
+
+	prevClient := HTTPClient
+	HTTPClient = &http.Client{Timeout: 5 * time.Second, Transport: tr, CheckRedirect: prevClient.CheckRedirect}
+	defer func() { HTTPClient = prevClient }()
+
+	assetURL := "https://" + proxyLn.Addr().String() + "/geoip.dat"
+	if _, err := fetchBytes(context.Background(), assetURL, 1024); err == nil {
+		t.Fatal("expected first stalled HTTP/2 request to time out")
+	}
+	data, err := fetchBytes(context.Background(), assetURL, 1024)
+	if err != nil {
+		t.Fatalf("second request failed instead of dialing fresh connection: %v", err)
+	}
+	if string(data) != "fresh-h2-data" {
+		t.Fatalf("got %q, want fresh-h2-data", data)
+	}
+	if accepts.Load() < 2 {
+		t.Fatalf("expected fresh TCP connection on retry, got %d accepts", accepts.Load())
+	}
+	if proto := seenProto.Load().(string); proto != "HTTP/2.0" {
+		t.Fatalf("expected HTTP/2.0 transport negotiation, got %q", proto)
 	}
 }

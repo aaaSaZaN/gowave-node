@@ -241,10 +241,61 @@ func GeodataDirectory() (string, error) {
 	return assetDirectory(core), nil
 }
 
-// Prepare is called with the controller's state.Operation gate held.
-func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) (func(bool) error, error) {
+// PreparedArtifacts holds core and geodata staged during network I/O before
+// taking the controller's state.Operation write lock.
+type PreparedArtifacts struct {
+	process       *ProcessManager
+	execPath      string
+	candidate     string
+	pendingCustom bool
+	geodata       *updater.StagedGeodata
+	applied       bool
+}
+
+// Discard deletes temporary staged artifacts if Apply was not called.
+func (a *PreparedArtifacts) Discard() {
+	if a == nil || a.applied {
+		return
+	}
+	if a.geodata != nil {
+		a.geodata.Discard()
+	}
+	if a.candidate != "" && a.candidate != a.execPath && a.candidate != a.execPath+".stock" {
+		_ = os.Remove(a.candidate)
+	}
+	a.candidate = ""
+	a.applied = true
+}
+
+// Apply installs staged geodata and records the pending core.
+// Called with the controller's state.Operation write lock held.
+func (a *PreparedArtifacts) Apply() (func(bool) error, error) {
+	if a == nil {
+		return nil, nil
+	}
+	finish, err := a.geodata.Install()
+	if err != nil {
+		a.Discard()
+		return nil, err
+	}
+	a.process.mu.Lock()
+	oldPending := a.process.pendingCore
+	execPath := a.process.execPath
+	a.process.pendingCore = a.candidate
+	a.process.pendingCustom = a.pendingCustom
+	a.process.mu.Unlock()
+	if oldPending != "" && oldPending != execPath && oldPending != execPath+".stock" && oldPending != a.candidate {
+		_ = os.Remove(oldPending)
+	}
+	a.applied = true
+	return finish, nil
+}
+
+// StagePrepare validates and downloads core and geodata artifacts without
+// holding the controller's state.Operation gate.
+func (p *ProcessManager) StagePrepare(ctx context.Context, geodata interface{}) (*PreparedArtifacts, error) {
 	p.mu.Lock()
-	execPath, assetDir, pendingCore := p.execPath, p.assetDir, p.pendingCore
+	execPath, assetDir := p.execPath, p.assetDir
 	p.mu.Unlock()
 	candidate := execPath
 	pendingCustom := p.HasLocalCoreOverride()
@@ -265,19 +316,30 @@ func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) (func
 			pendingCustom = cfg["core"] != nil
 		}
 	}
-	if pendingCore != "" && pendingCore != execPath && pendingCore != execPath+".stock" {
-		os.Remove(pendingCore)
+	stagedGeodata, err := updater.StageAssets(ctx, assetDir, geodata)
+	if err != nil {
+		if candidate != "" && candidate != execPath && candidate != execPath+".stock" {
+			_ = os.Remove(candidate)
+		}
+		return nil, err
 	}
-	finish, err := updater.PrepareAssets(ctx, assetDir, geodata)
-	if err != nil && candidate != "" && candidate != execPath && candidate != execPath+".stock" {
-		os.Remove(candidate)
-		candidate = ""
+	return &PreparedArtifacts{
+		process:       p,
+		execPath:      execPath,
+		candidate:     candidate,
+		pendingCustom: pendingCustom,
+		geodata:       stagedGeodata,
+	}, nil
+}
+
+// Prepare is called with the controller's state.Operation gate held.
+func (p *ProcessManager) Prepare(ctx context.Context, geodata interface{}) (func(bool) error, error) {
+	prepared, err := p.StagePrepare(ctx, geodata)
+	if err != nil {
+		return nil, err
 	}
-	p.mu.Lock()
-	p.pendingCore = candidate
-	p.pendingCustom = pendingCustom
-	p.mu.Unlock()
-	return finish, err
+	defer prepared.Discard()
+	return prepared.Apply()
 }
 
 func (p *ProcessManager) ensureLocalCore(ctx context.Context, path string) error {

@@ -246,3 +246,40 @@ func TestOriginalRoutesAndResponseContracts(t *testing.T) {
 	}
 
 }
+
+type headerCountWriter struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (w *headerCountWriter) WriteHeader(code int) {
+	w.writes++
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestRequestTimeoutAvoidsSuperfluousWriteHeader(t *testing.T) {
+	t.Run("handler writes response on deadline", func(t *testing.T) {
+		mw := requestTimeout(20 * time.Millisecond)
+		h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"response":{"isStarted":false}}`))
+		}))
+		rec := &headerCountWriter{ResponseRecorder: httptest.NewRecorder()}
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/node/xray/start", nil))
+		if rec.Code != http.StatusOK || rec.writes != 1 {
+			t.Fatalf("status=%d writes=%d, want 200 and 1", rec.Code, rec.writes)
+		}
+	})
+	t.Run("handler returns without writing on deadline", func(t *testing.T) {
+		mw := requestTimeout(20 * time.Millisecond)
+		h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		rec := &headerCountWriter{ResponseRecorder: httptest.NewRecorder()}
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/node/xray/start", nil))
+		if rec.Code != http.StatusGatewayTimeout || rec.writes != 1 {
+			t.Fatalf("status=%d writes=%d, want 504 and 1", rec.Code, rec.writes)
+		}
+	})
+}
